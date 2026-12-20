@@ -45,7 +45,7 @@ def audit(content: Path, text: str | None = None) -> dict[str, object]:
     review_commands: list[dict[str, object]] = []
     in_math = False
     for index, line in enumerate(active_lines, start=1):
-        labels_with_lines.extend((label, index) for label in LABEL_RE.findall(line))
+        labels_with_lines.extend((label, index) for label in LABEL_RE.findall(line) if label != "-")
         crossrefs.extend(CROSSREF_RE.findall(line))
         if not in_math:
             if HEADING1_RE.match(line.strip()):
@@ -85,6 +85,8 @@ def audit(content: Path, text: str | None = None) -> dict[str, object]:
         blocking_issues.append(
             f"expected exactly one level-1 heading for a single-chapter export; found {len(heading1_lines)}"
         )
+    if in_math:
+        blocking_issues.append("unbalanced math delimiters")
     if duplicate_labels:
         blocking_issues.append(f"duplicate labels: {len(duplicate_labels)}")
     if unresolved_crossrefs:

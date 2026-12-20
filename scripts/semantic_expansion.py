@@ -27,11 +27,12 @@ class SourceSegment:
     line: int = 1
 
 
-def source_segments(path: Path, root: Path, stack: tuple[Path, ...] = ()) -> tuple[list[SourceSegment], bool]:
+def source_segments(path: Path, root: Path, stack: tuple[Path, ...] = (), *, assembly_text: str | None = None) -> tuple[list[SourceSegment], bool]:
     path = path.resolve(strict=True)
     if not path.is_relative_to(root) or path in stack:
         raise ValueError(f"include escapes staged root or forms a cycle: {path}")
-    lines = path.read_text(encoding='utf-8-sig').splitlines(keepends=True)
+    text = path.read_text(encoding='utf-8-sig') if assembly_text is None else assembly_text
+    lines = text.splitlines(keepends=True)
     plain = [preflight_typst.strip_line_comment(line.rstrip('\r\n')) for line in lines]
     is_wrapper = not stack and any(re.match(r'^\s*#show:\s*nwpu-thesis\.with\s*\(', line) for line in plain)
     if is_wrapper:

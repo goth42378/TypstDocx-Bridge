@@ -64,13 +64,7 @@ def verify_tree(root: Path, records: list[dict[str, object]], check_mtime: bool)
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", type=Path)
-    parser.add_argument("--json", type=Path)
-    args = parser.parse_args()
-
-    manifest_path = args.manifest.resolve(strict=True)
+def verify_manifest(manifest_path: Path) -> dict:
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     records = payload.get("copied_files", [])
     source_root = Path(payload["source_root"]).resolve(strict=True)
@@ -86,6 +80,20 @@ def main() -> int:
         if result["source"]["status"] == "passed" and result["staged_copy"]["status"] == "passed"
         else "failed"
     )
+    if not records:
+        result["status"] = "failed"
+        result["error"] = "Empty source manifest"
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--json", type=Path)
+    args = parser.parse_args()
+
+    manifest_path = args.manifest.resolve(strict=True)
+    result = verify_manifest(manifest_path)
     rendered = json.dumps(result, ensure_ascii=False, indent=2)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)

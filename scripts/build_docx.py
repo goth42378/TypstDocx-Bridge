@@ -9,17 +9,18 @@ import json
 import re
 import shutil
 import subprocess
-from copy import deepcopy
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
 
-from lxml import etree, html as lxml_html
+from formula_batch import FormulaRenderer
+from figure_batch import prepare_svgs
+from resource_cache import Resources
 from docx import Document
 from docx.enum.section import WD_SECTION_START
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_TABLE_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Mm, Pt, RGBColor
@@ -52,6 +53,12 @@ class Block:
     bookmark: str = ""
     source: Path | None = None
     chapter: int = 0
+    numbered: bool = True
+    keep_next: bool = False
+    keep_lines: bool = False
+    widths: tuple[str, ...] = ()
+    size: float = 10.5
+    rendered: Path | None = None
 
 
 @dataclass
@@ -67,6 +74,8 @@ class BuildLog:
         self.image_failures: list[dict[str, str]] = []
         self.unresolved_refs: list[str] = []
         self.counts: dict[str, int] = {}
+        self.timings: dict[str, float] = {}
+        self.resources = {}
 
     def bump(self, name: str, amount: int = 1) -> None:
         self.counts[name] = self.counts.get(name, 0) + amount
@@ -201,7 +210,8 @@ def parse_equation(raw: str) -> Block:
     math = raw[first + 1 : last].strip() if first >= 0 and last > first else raw.strip()
     trailing = raw[last + 1 :] if last >= 0 else ""
     label_match = re.search(r"<([^>]+)>", trailing)
-    return Block(kind="equation", text=math, label=label_match.group(1) if label_match else "")
+    label = label_match.group(1) if label_match else ""
+    return Block(kind="equation", text=math, label="" if label == "-" else label, numbered=label != "-")
 
 
 def parse_typst(content: Path, text: str | None = None) -> list[Block]:
@@ -262,6 +272,9 @@ def parse_typst(content: Path, text: str | None = None) -> list[Block]:
         if starts_display_equation(stripped):
             flush()
             raw, index = collect_equation(lines, index)
+            if raw.rstrip().endswith("$") and index < len(lines) and re.fullmatch(r"\s*<[A-Za-z0-9_:-]+>\s*", lines[index]):
+                raw += " " + lines[index].strip()
+                index += 1
             blocks.append(parse_equation(raw))
             continue
         item = re.match(r'^\+\s+(.+)$', stripped)
@@ -313,7 +326,7 @@ def assign_numbers(blocks: list[Block], chapter: int, full_document: bool = Fals
             current_chapter += 1
             counters = {"figure": 0, "table": 0, "equation": 0}
         block.chapter = current_chapter
-        if block.kind not in counters:
+        if not block.numbered or block.kind not in counters:
             continue
         if current_chapter < chapter:
             raise ValueError("Figure, table, or equation before the first chapter")
@@ -326,7 +339,9 @@ def assign_numbers(blocks: list[Block], chapter: int, full_document: bool = Fals
         if block.label in refs:
             raise ValueError(f"Duplicate label: {block.label}")
         refs[block.label] = target
-        if block.kind == "equation":
+        if block.kind == "equation" and not block.label.startswith("eqt:"):
+            if f"eqt:{block.label}" in refs:
+                raise ValueError(f"Duplicate equation alias: {block.label}")
             refs[f"eqt:{block.label}"] = target
     return refs
 
@@ -624,65 +639,6 @@ def add_ref_field(paragraph, target: RefTarget) -> None:
     run_end._r.append(end)
 
 
-class FormulaRenderer:
-    """Convert Typst math to editable Word OMML through Typst HTML MathML."""
-
-    def __init__(self, tinymist: Path, mml2omml: Path, cache: Path, log: BuildLog) -> None:
-        self.tinymist = tinymist
-        self.transform = etree.XSLT(etree.parse(str(mml2omml)))
-        self.cache = cache
-        self.log = log
-        cache.mkdir(parents=True, exist_ok=True)
-
-    def render(self, math: str, display: bool):
-        digest = hashlib.sha256(("D" if display else "I").encode() + math.encode("utf-8")).hexdigest()[:20]
-        typ = self.cache / f"formula-{digest}.typ"
-        html_path = self.cache / f"formula-{digest}.html"
-        omml_path = self.cache / f"formula-{digest}.omml.xml"
-        try:
-            if not omml_path.exists() or not omml_path.stat().st_size:
-                source = f"$ {math} $\n" if display else f"Inline ${math}$ text.\n"
-                typ.write_text(source, encoding="utf-8")
-                command = [str(self.tinymist), "compile", "--root", str(self.cache), str(typ), str(html_path)]
-                completed = subprocess.run(
-                    command,
-                    text=True,
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                if completed.returncode != 0 or not html_path.exists():
-                    raise RuntimeError((completed.stderr or completed.stdout)[-1200:])
-
-                html_root = lxml_html.fromstring(html_path.read_text(encoding="utf-8"))
-                math_nodes = html_root.xpath("//math")
-                if not math_nodes:
-                    raise RuntimeError("Tinymist HTML output contained no MathML <math> element")
-                mathml = deepcopy(math_nodes[0])
-                mathml.tail = None
-                for element in mathml.iter():
-                    if isinstance(element.tag, str) and not element.tag.startswith("{"):
-                        element.tag = f"{{{MATHML_NS}}}{element.tag}"
-                transformed = self.transform(mathml)
-                root = transformed.getroot()
-                if etree.QName(root).localname == "oMath":
-                    omath = root
-                else:
-                    omath = root.find(f"{{{OMML_NS}}}oMath")
-                if omath is None:
-                    raise RuntimeError("MML2OMML transform produced no m:oMath element")
-                omml_path.write_bytes(
-                    etree.tostring(omath, encoding="utf-8", xml_declaration=True, with_tail=False)
-                )
-                self.log.bump("unique_omml_conversions")
-            parsed = etree.fromstring(omml_path.read_bytes())
-            self.log.bump("editable_formula_occurrences")
-            return parsed
-        except Exception as exc:
-            self.log.formula_failures.append({"math": math, "error": str(exc)[-1200:]})
-            return None
-
-
 def prepare_image(source: Path, cache: Path, node: Path, svg_script: Path, log: BuildLog) -> Path | None:
     if not source.is_file():
         log.image_failures.append({"path": str(source), "error": "missing"})
@@ -710,7 +666,7 @@ def prepare_image(source: Path, cache: Path, node: Path, svg_script: Path, log: 
     if source.suffix.lower() != ".svg":
         return source
     cache.mkdir(parents=True, exist_ok=True)
-    output = cache / f"svg-{hashlib.sha1(str(source).encode()).hexdigest()[:16]}.png"
+    output = cache / f"svg-{hashlib.sha256(source.read_bytes()).hexdigest()}.png"
     if output.exists() and output.stat().st_size:
         return output
     completed = subprocess.run(
@@ -903,7 +859,7 @@ def create_template(path: Path) -> None:
     document.save(path)
 
 
-def attach_heading_numbering(document, chapter_number: int) -> int:
+def attach_heading_numbering(document, chapter_number: int, *, school=False) -> int:
     """Link a real three-level outline list to Heading 1/2/3 styles."""
     numbering = document.part.numbering_part.element
     abstract_ids = [
@@ -935,6 +891,10 @@ def attach_heading_numbering(document, chapter_number: int) -> int:
         num_fmt = OxmlElement("w:numFmt")
         num_fmt.set(qn("w:val"), "decimal")
         pstyle = OxmlElement("w:pStyle")
+        if school:
+            style_name = document.styles[f"西工大博士标题{level + 1}"].style_id
+            if not level:
+                level_text = "第%1章 "
         pstyle.set(qn("w:val"), style_name)
         text = OxmlElement("w:lvlText")
         text.set(qn("w:val"), level_text)
@@ -973,6 +933,10 @@ def attach_heading_numbering(document, chapter_number: int) -> int:
     num.append(override)
     numbering.append(num)
 
+    if school:
+        # Front pages and unnumbered back headings share the same native style.
+        # Only chapter paragraphs opt into automatic numbering.
+        return num_id
     for level, style_name in enumerate(("Heading 1", "Heading 2", "Heading 3")):
         style = document.styles[style_name]
         ppr = style.element.get_or_add_pPr()
@@ -1114,6 +1078,80 @@ def setup_thesis_section(section, title: str, chapter: int, even_header: str) ->
         add_page_number(paragraph)
 
 
+def expressions(blocks):
+    for block in blocks:
+        if block.kind == "equation":
+            yield "D", block.text
+            continue
+        for text in (block.text, block.caption, *(c for row in block.rows for c in row)):
+            for token in TOKEN_RE.findall(text):
+                if token.startswith("$"):
+                    yield "I", token[1:-1].strip()
+
+
+def figure_source(block, root):
+    if block.rendered is not None:
+        return block.rendered.resolve(strict=True)
+    path = block.path
+    source = (root / path.lstrip("/\\\\") if root and path.startswith(("/", "\\\\")) else block.source.parent / path).resolve()
+    if root and not source.is_relative_to(root.resolve()):
+        raise ValueError(f"Figure escapes staged project: {path}")
+    if not path or not source.is_file():
+        raise ValueError(f"Missing image in {block.source}: {path}")
+    return source
+
+
+def prepare_resources(args, blocks, log, resources):
+    from concurrent.futures import ThreadPoolExecutor
+
+    start = time.perf_counter()
+    inputs = {}
+    for block in blocks:
+        if block.kind == "figure":
+            try:
+                inputs[id(block)] = figure_source(block, getattr(args, "staged_root", None))
+            except ValueError as exc:
+                log.image_failures.append({"path": block.path, "error": str(exc)})
+    svgs = [path for path in inputs.values() if path.suffix.lower() == ".svg"]
+    math = list(expressions(blocks))
+
+    def prepare_math():
+        begin = time.perf_counter()
+        renderer = FormulaRenderer(args.tinymist, args.mml2omml, args.cache / "formulas", log,
+                                   resources=resources, batch_size=getattr(args, "batch_size", 160))
+        renderer.prepare(math)
+        log.timings["formula_s"] = round(time.perf_counter() - begin, 4)
+        return renderer
+
+    def prepare_images():
+        begin = time.perf_counter()
+        # Each thread owns a separate SQLite connection. Only immutable
+        # resource bytes cross runs. The DOCX is assembled on the main thread.
+        store = Resources(resources.cache_dir)
+        try:
+            svg = prepare_svgs(svgs, args.cache / "images", args.node, args.svg_script, store, log)
+            images = {}
+            for key, source in inputs.items():
+                images[key] = svg.get(source) or prepare_image(source, args.cache / "images", args.node, args.svg_script, log)
+            return images, store.stats
+        finally:
+            store.close()
+            log.timings["images_s"] = round(time.perf_counter() - begin, 4)
+
+    if len(svgs) >= 4 and len(math) >= 20:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(prepare_images)
+            renderer = prepare_math()
+            images, stats = task.result()
+    else:
+        renderer = prepare_math()
+        images, stats = prepare_images()
+    resources.stats.update(stats)
+    log.timings["resources_wall_s"] = round(time.perf_counter() - start, 4)
+    log.resources = dict(resources.stats)
+    return renderer, images
+
+
 def build_document(args) -> BuildLog:
     log = BuildLog()
     full_document = getattr(args, "full_document", False)
@@ -1145,7 +1183,13 @@ def build_document(args) -> BuildLog:
         settings.append(update)
     update.set(qn("w:val"), "true")
 
-    formula_renderer = FormulaRenderer(args.tinymist, args.mml2omml, args.cache / "formulas", log)
+    cache = Resources(getattr(args, "cache_dir", None))
+    try:
+        formula_renderer, images = prepare_resources(args, blocks, log, cache)
+    finally:
+        cache.close()
+    if log.formula_failures or log.image_failures:
+        return log
     front_data = getattr(args, "front_matter", None)
     if full_document and front_data is not None:
         import front_matter
@@ -1191,13 +1235,18 @@ def build_document(args) -> BuildLog:
             add_inline_content(paragraph, block.text, refs, formula_renderer, log)
         elif block.kind == "equation":
             paragraph = document.add_paragraph(style="NWPU Equation")
-            paragraph.add_run("\t")
+            if block.numbered:
+                paragraph.add_run("\t")
+            else:
+                paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
             omath = formula_renderer.render(block.text, display=True)
             if omath is not None:
                 paragraph._p.append(omath)
             else:
                 run = paragraph.add_run(block.text)
                 set_run_font(run, latin="Cambria Math", east_asia="Cambria Math", size=10)
+            if not block.numbered:
+                continue
             paragraph.add_run("\t")
             paragraph.add_run("（")
             add_automatic_number(paragraph, block, block.chapter, bookmark_id, full_document)
@@ -1206,15 +1255,7 @@ def build_document(args) -> BuildLog:
             if block.bookmark:
                 bookmark_id += 1
         elif block.kind == "figure":
-            staged_root = getattr(args, 'staged_root', None)
-            if staged_root and block.path.startswith(('/', '\\')):
-                source = (staged_root / block.path.lstrip('/\\')).resolve()
-            else:
-                source = (block.source.parent / block.path).resolve()
-            if staged_root and not source.is_relative_to(staged_root.resolve()):
-                log.image_failures.append({"path": block.path, "error": "figure escapes the staged project"})
-                source = None
-            image = prepare_image(source, args.cache / "images", args.node, args.svg_script, log) if source else None
+            image = images.get(id(block))
             if image:
                 paragraph = document.add_paragraph(style="NWPU Figure")
                 run = paragraph.add_run()
@@ -1249,8 +1290,7 @@ def build_document(args) -> BuildLog:
                 set_table_borders(table)
                 repeat_table_header(table.rows[0])
                 for row_index, source_row in enumerate(block.rows):
-                    for col_index in range(col_count):
-                        cell = table.cell(row_index, col_index)
+                    for col_index, cell in enumerate(table.rows[row_index].cells):
                         cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
                         paragraph = cell.paragraphs[0]
                         paragraph.style = "NWPU Table Header" if row_index == 0 else "NWPU Table Text"
@@ -1264,7 +1304,9 @@ def build_document(args) -> BuildLog:
                 document.add_paragraph(style="NWPU Table Spacer")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    document.save(args.output)
+    if not (log.formula_failures or log.image_failures or log.unresolved_refs):
+        with args.output.open("xb") as out:
+            document.save(out)
     log.counts["reference_targets"] = len({target.bookmark for target in refs.values()})
     return log
 
@@ -1285,6 +1327,14 @@ def main() -> int:
     args = parser.parse_args()
 
     args.content = args.content.resolve(strict=True)
+    skill = Path(__file__).resolve().parents[1]
+    for dst in (args.output, args.report, args.cache):
+        if dst.resolve().is_relative_to(skill) or dst.resolve().is_relative_to(args.content.parent):
+            parser.error("keep outputs outside the staged content and skill directories")
+    if args.output.exists() or args.output.is_symlink() or args.report.exists() or args.report.is_symlink():
+        parser.error("use a new output and report")
+    if args.create_template and (args.template.exists() or args.template.is_symlink()):
+        parser.error("refusing to replace an existing template")
     args.tinymist = args.tinymist.resolve(strict=True)
     args.mml2omml = args.mml2omml.resolve(strict=True)
     args.node = args.node.resolve(strict=True)

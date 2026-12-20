@@ -1,265 +1,166 @@
 # TypstDocx Bridge
 
-将 Typst 论文项目中的语义内容桥接到可继续编辑、可统一套用 Word 样式的
-`.docx` 文档。
+把 Typst 论文导出为可继续编辑的 Word 文档。标题使用 Word 多级编号，表格是原生三线表，正文公式可用公式编辑器修改。移动图表后，可以更新 Word 域来刷新编号和交叉引用。
 
-Codex skill 标识为 `$export-typst-to-docx`。项目关注的是内容交接，而不是把
-Typst/PDF 的页面外观逐像素复刻到 Word。
+**0.5.0** 新增西北工业大学 2025 年版学术博士论文导出流程。可以先生成预览，确认内容后再让桌面 Word 刷新目录、检查页码和输出校样。修改一章后再次导出时，程序会重新读取正文，并可复用未变化的公式和插图。
 
-## 能做什么
+> **学校 Word 原件由使用者在本机提供。** 仓库仅附独立生成的空白正文样式和虚构样例，不含学校指南原件、真实论文或个人资料。通用正文导出无需学校指南。
 
-- 将 Typst 的一至三级标题转换为真正的 Word `Heading 1/2/3`。
-- 将正文和题注写入 `Normal`、`Caption` 等命名样式，便于在 Word 中统一修改。
-- 将 PNG、JPEG、SVG 和单页 PDF 图片嵌入 Word；SVG 和 PDF 会转换为 PNG。
-- 将行内和独立公式转换为可编辑的 Word OMML 公式，而不是公式截图。
-- 将管道式表格转换为可编辑的 Word 三线表。
-- 使用 Word `SEQ` 字段自动编号图、表和公式，并使用 `REF` 字段生成交叉引用。
-- 转换前把所需文件暂存到源库之外，转换后用哈希清单确认源文件未被修改。
+## 选哪个入口
 
-支持通过静态 `#include` 装配入口导出多章节正文，并生成西工大格式奇偶页眉、页码和奇数页起章。默认生成未填写的封面、中英文题名页、中英文摘要页和可更新目录；完整参考文献暂不生成。
-支持章节正文中多层静态 `#include`、单层 `+` 编号列表，以及限定形式的 `formula-note` 和 `block(breakable: false)` 内容；图片仍按所属源文件解析相对路径。
-新增、删除或移动整章后，请重新导出，或在 Word 中调整章节列表起始值再更新域。
+| 要做的事 | 运行脚本 | 导出结果 |
+|---|---|---|
+| 按西工大学术博士版式导出全文或指定章节 | [export_nwpu.py](scripts/export_nwpu.py) | 外封、中英文题名页、摘要、目录、正文和文献。填写栏默认留空 |
+| 把多章正文交给其他人继续编辑 | [export_thesis.py](scripts/export_thesis.py) | 通用 Word 样式、自动编号和跨章引用，文献键保留为文本 |
+| 只转换一章正文或使用自己的空白样式模板 | [build_docx.py](scripts/build_docx.py) | 读取已暂存的正文文件，按指定章号生成 DOCX |
 
-## 从哪里转换
+本项目独立维护，最初用于 [modern-npu-thesis](https://github.com/1195343015/modern-npu-thesis) 写作流程。转换器支持静态 Typst 内容的一个子集。使用计算宏、复杂合并单元格、动态路径或特殊文献格式前，请先看[兼容范围](references/compatibility.md)。
 
-本项目最初用于把
-[modern-npu-thesis](https://github.com/1195343015/modern-npu-thesis)
-工作流编写的 Typst 学位论文内容转换为 Word，典型输入是项目中的
-`content.typ` 或其他实际包含标题、正文、公式、图表和引用的 `.typ` 文件。
+## 准备环境
 
-转换路线是：
+以下命令在 Windows 的 PowerShell 7 中执行。先克隆仓库或下载解压，然后进入包含 `SKILL.md` 的目录。可以直接运行脚本，也可以把这个目录放到 `$HOME\.codex\skills\export-typst-to-docx`，按 [SKILL.md](SKILL.md) 使用。
 
-```text
-Typst 源项目
-  -> 只读依赖暂存
-  -> 受约束的语义内容解析
-  -> Tinymist HTML/MathML
-  -> Office OMML + Word 命名样式/字段
-  -> 可编辑 DOCX
-```
+| 依赖 | 用途 |
+|---|---|
+| Python 3.10+，以及 [requirements.txt](requirements.txt) 中的包 | 读写 DOCX、检查 XML 和 Word 输出的 PDF |
+| Tinymist、Microsoft Office 的 `MML2OMML.XSL` | 将 Typst 数学表达式转换为可编辑的 OMML 公式 |
+| Node.js 和 sharp（版本须相互兼容） | 处理 SVG 图片，仓库样稿使用了 SVG |
+| Poppler 的 `pdfinfo` 和 `pdftoppm` | 仅在正文插入单页 PDF 图片时需要 |
+| Windows 桌面版 Microsoft Word、PowerShell 7 | 刷新域、重新分页并核验正式稿 |
 
-这不是 PDF 转 Word，也不是 `modern-npu-thesis` 的分支或官方组件。仓库不包含
-该模板的源码、字体或任何用户论文内容。内置的 NWPU Word 内容模板是为语义
-导出独立生成的样式载体，不是学校发布的官方 Word 模板。其他 Typst 项目只要
-使用当前支持的语义结构也可以转换。
-
-## 当前支持范围
-
-- `=`, `==`, `===` 标题；
-- 普通正文和 `$...$` 行内公式；
-- 独立公式及其标签；
-- `capfig(...)` 图片；
-- `captab(...)` 包裹的管道式表格；
-- `@fig:...`、`@tab:...`、`@eqt:...` 交叉引用；
-- 其他 `@CitationKey` 以 `[CitationKey]` 文本保留，供后续文献工具处理。
-
-其他复杂宏、子图、跨行/跨列表格、脚注、代码块、动态包含的正文和完整参考
-文献渲染目前需要人工检查或扩展解析器。详细边界见
-[`references/compatibility.md`](references/compatibility.md)。
-
-## 环境要求
-
-当前流程在 Windows 11 上验证。需要：
-
-- Python 3.10 或更高版本；
-- Python 包 `python-docx` 和 `lxml`；
-- Node.js 和 `sharp`，仅在处理 SVG 时使用；
-- Tinymist CLI；可直接使用 VS Code Tinymist 扩展目录中的 `tinymist.exe`；
-- Microsoft Office 安装目录中的 `MML2OMML.XSL`；
-- Microsoft Word，推荐用于更新字段和最终目视检查。
-- Poppler 的 `pdfinfo` 和 `pdftoppm`，仅在处理单页 PDF 图片时需要。
-
-整篇正文可使用 `scripts/export_thesis.py`；完整命令和只读要求见
-[`SKILL.md`](SKILL.md) 中的 “Full thesis” 工作流。单章仍可使用下面的原有流程。
-
-仓库不会再分发 Tinymist、Microsoft Office 文件或第三方字体，使用者应自行安装
-并遵守它们各自的许可证。
-
-## 安装为 Codex skill
-
-可以直接把仓库克隆到 Codex skills 目录：
-
-```powershell
-$SkillTarget = Join-Path $env:USERPROFILE '.codex\skills\export-typst-to-docx'
-git clone https://github.com/goth42378/TypstDocx-Bridge.git $SkillTarget
-```
-
-重启或重新加载 Codex 后，可这样请求：
-
-```text
-使用 $export-typst-to-docx，把这个 Typst 章节转换为可编辑 Word。
-源项目必须保持只读，输出和缓存放到源库之外。
-```
-
-也可以不安装 skill，直接运行仓库中的脚本。
-
-## 安装脚本依赖
-
-在 `export-typst-to-docx` 目录中执行：
+已有兼容环境时，直接指定 Python 路径。新环境可按以下命令准备。
 
 ```powershell
 py -3 -m venv .venv
-& '.\.venv\Scripts\python.exe' -m pip install -r requirements.txt
+if ($LASTEXITCODE -ne 0) { throw '创建环境失败' }
+$Python = (Resolve-Path -LiteralPath '.\.venv\Scripts\python.exe').Path
+& $Python -m pip install -r requirements.txt
+if ($LASTEXITCODE -ne 0) { throw '安装 Python 依赖失败' }
 npm install
+if ($LASTEXITCODE -ne 0) { throw '安装 sharp 失败' }
 ```
 
-## 整篇论文转换示例
+## 用学校版式试跑两章虚构样稿
 
-以下命令使用 Windows PowerShell 和占位路径。把入口、工具和项目路径替换为
-自己的实际路径。`$SourceRoot` 只读；`$WorkDir` 和 `$OutputDocx` 必须位于源
-项目之外，并且执行前均不存在。
+### 1. 生成预览
+
+学校版式需使用本机的《西北工业大学研究生学位论文写作指南（2025版）》Word 原件。程序在下载目录查找并校验文件。也可以用 `--guide` 或环境变量 `TYPSTDOCX_GUIDE` 指定路径。若指纹或结构不匹配，程序会停止，详见[版式说明](references/nwpu-2025-word-style-profile.md)。
 
 ```powershell
-$Python = (Resolve-Path '.\.venv\Scripts\python.exe').Path
-$SourceRoot = 'D:\path\to\typst-project'
-$Entry = 'template\thesis.typ'
-$WorkDir = 'D:\path\to\conversion-work\thesis-job-01'
-$OutputDocx = 'D:\path\to\conversion-work\thesis.docx'
-$Tinymist = 'C:\path\to\tinymist.exe'
-$Mml2Omml = 'C:\Program Files\Microsoft Office\root\Office16\MML2OMML.XSL'
-$Node = (Get-Command node).Source
-$env:NODE_PATH = (Resolve-Path '.\node_modules').Path
-
-& $Python 'scripts\export_thesis.py' `
-  --source-root $SourceRoot `
-  --entry $Entry `
-  --work-dir $WorkDir `
-  --output $OutputDocx `
-  --tinymist $Tinymist `
-  --mml2omml $Mml2Omml `
-  --node $Node
-if ($LASTEXITCODE -ne 0) { throw '转换失败，请检查工作目录中的 conversion-report.json' }
-
-& pwsh -NoProfile -File 'scripts\refresh_word_fields.ps1' `
-  -Docx $OutputDocx `
-  -Pdf (Join-Path $WorkDir 'qa-preview.pdf')
-if ($LASTEXITCODE -ne 0) { throw 'Word 域更新失败' }
-
-& pwsh -NoProfile -File 'scripts\verify_word_toc.ps1' -Docx $OutputDocx
-if ($LASTEXITCODE -ne 0) { throw '目录核验失败' }
+$Python = (Resolve-Path -LiteralPath '.\.venv\Scripts\python.exe').Path
+$Export = Join-Path $HOME 'TypstDocx-exports'
+$Stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+$Job = Join-Path $Export "job-$Stamp"
+$Output = Join-Path $Export "example-$Stamp.docx"
+$InputArgs = @(
+  '--source-root', 'examples',
+  '--entry', 'synthetic-thesis/main.typ',
+  '--expect-chapters', '1-2',
+  '--cache-dir', (Join-Path $Export 'private-cache')
+)
+& $Python -B scripts/export_nwpu.py @InputArgs --mode prepare --work-dir $Job
+if ($LASTEXITCODE -ne 0) { throw '预览失败，请检查工作目录中的报告' }
+Join-Path $Job 'preview-unrefreshed.docx'
 ```
 
-转换报告和源文件核验结果保存在工作目录中。预览 PDF 供检查页面使用，不是
-必须交付的文件。修改正文后应重新更新 Word 域和目录；封面、题名页和摘要默认
-留空，只有显式指定 `--populate-front-matter` 才尝试填入来源文件中的信息。
-参考文献列表目前不导出，正文中的引用键保留为文本。
+打开 `preview-unrefreshed.docx` 检查正文、3 处插图、2 张正文表格和 7 处可编辑公式。预览阶段还没有调用 Word 刷新目录。若要继续使用这份预览，请保持文件不变。
 
-## 单章转换示例
+### 2. 从预览生成正式稿
 
-以下示例使用占位路径。`$SourceRoot` 是只读 Typst 项目，`$WorkRoot` 必须位于
-源项目之外，且 `$StageRoot` 在执行暂存命令前不能已经存在。
+在同一个 PowerShell 会话中继续运行。程序会再次核对源文件和预览，再让 Word 处理独立副本。若期间修改了正文，请用新的工作目录重跑第一步。
 
 ```powershell
-$SkillRoot = (Resolve-Path '.').Path
-$Python = (Resolve-Path '.\.venv\Scripts\python.exe').Path
-$SourceRoot = 'D:\path\to\typst-project'
-$WorkRoot = 'D:\path\to\conversion-work\chapter-02'
-$StageRoot = Join-Path $WorkRoot 'staged-project'
-$OutputRoot = Join-Path $WorkRoot 'output'
+& $Python -B scripts/export_nwpu.py --mode finish --work-dir $Job --output $Output
+if ($LASTEXITCODE -ne 0) { throw 'Word 核验未通过，请检查 conversion-report.json' }
+Get-Item -LiteralPath $Output
+```
 
-$Entry = 'writing\drafts\chapter_02\chapter.typ'
-$ContentRelative = 'writing\drafts\chapter_02\content.typ'
-$Tinymist = 'C:\path\to\tinymist.exe'
-$Mml2Omml = 'C:\Program Files\Microsoft Office\root\Office16\MML2OMML.XSL'
-$Node = (Get-Command node).Source
-$env:NODE_PATH = (Resolve-Path '.\node_modules').Path
+成功时，`conversion-report.json` 中的 `status` 为 `verified`。工作目录内保留 Word 导出的 `proof.pdf` 和逐条目录记录 `toc-verified.json`。自动检查覆盖目录与实际页脚、公式和编号、图表与题注、表格分页及同页要求。交付前请再目视检查校样，尤其是长公式和图内小字。
 
-& $Python 'scripts\stage_project.py' `
-  --source-root $SourceRoot `
-  --entry $Entry `
-  --destination $StageRoot
+### 3. 查看页面变化
+
+```powershell
+& $Python -B scripts/review_pages.py --work-dir $Job
+if ($LASTEXITCODE -ne 0) { throw '生成页面总览失败' }
+```
+
+脚本生成逐页 PNG、带页码的总览和 `review-index.json`。下次可用 `--previous` 指向上一次的索引，对比同一页位的渲染结果。前文增删造成的分页移动也会被标记。
+
+## 换成自己的项目
+
+- `--source-root` 指向覆盖所有依赖的项目根目录，`--entry` 使用相对路径。传入 `--expect-chapters` 核对预期章号。多个独立目录可按顺序重复传入 `--part ROOT ENTRY`。
+- **一次完成导出**时，用新的 `$Job` 和 `$Output` 运行 `& $Python -B scripts/export_nwpu.py @InputArgs --work-dir $Job --output $Output`。默认执行 `final`。只检查来源、标签及文献时，使用 `--mode check` 并省略 `--output`。
+- **反复改稿**时，每轮使用新目录，复用同一个私有 `--cache-dir`。公式和 SVG 会批量转换。`--compare-to` 可读取上次的 `conversion-report.json`，列出装配和正文文件的增删改。
+- **文献和前置页**。学校版式按首次引用顺序生成 GB 7714—2015 数字制文献。可用 `--bib` 指定项目内的文献库。只有明确需要填入封面和摘要时才使用 `--populate-front-matter`。
+- 图内标注随图片嵌入。正文、题注和表格中的受支持公式保留为 Word 公式。新增、移除或调换整章后请重新导出，以更新各章的编号起点。
+
+## 无学校原件时试用通用导出
+
+[两章虚构样稿](examples/synthetic-thesis/main.typ) 也能用通用入口导出。先按[环境说明](references/compatibility.md)设置 `TYPSTDOCX_TINYMIST`、`TYPSTDOCX_MML2OMML` 和 `TYPSTDOCX_NODE`，分别指向对应的可执行文件或 XSL 文件。
+
+```powershell
+$Python = (Resolve-Path -LiteralPath '.\.venv\Scripts\python.exe').Path
+$Export = Join-Path $HOME 'TypstDocx-exports'
+$Stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+$Tools = @(
+  '--tinymist', $env:TYPSTDOCX_TINYMIST,
+  '--mml2omml', $env:TYPSTDOCX_MML2OMML,
+  '--node', $env:TYPSTDOCX_NODE
+)
+$GenericArgs = @(
+  '--source-root', 'examples', '--entry', 'synthetic-thesis/main.typ',
+  '--work-dir', (Join-Path $Export "generic-$Stamp"),
+  '--output', (Join-Path $Export "generic-$Stamp.docx")
+)
+& $Python -B scripts/export_thesis.py @GenericArgs @Tools
+if ($LASTEXITCODE -ne 0) { throw '通用正文导出失败' }
+```
+
+<details>
+<summary>只导出一章正文，或使用自己的空白 Word 样式模板</summary>
+
+在同一会话沿用上面的 `$Python`、`$Export` 和 `$Tools`。示例使用[虚构单章](examples/synthetic-project/content.typ)。若替换 `--template`，请选没有示例正文且具备 `Heading 1/2/3`、`Normal`、`Caption` 等命名样式的空白 DOCX。
+
+```powershell
+$Run = Join-Path $Export ("chapter-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+$Stage = Join-Path $Run 'source'
+$Content = Join-Path $Stage 'content.typ'
+$Docx = Join-Path $Run 'chapter.docx'
+& $Python -B scripts/stage_project.py --source-root examples/synthetic-project --entry content.typ --destination $Stage
 if ($LASTEXITCODE -ne 0) { throw '暂存失败' }
-
-$Content = Join-Path $StageRoot $ContentRelative
-
-& $Python 'scripts\preflight_typst.py' $Content `
-  --strict `
-  --json (Join-Path $OutputRoot 'typst-preflight.json')
-if ($LASTEXITCODE -ne 0) { throw '预检未通过' }
-
-& $Python 'scripts\build_docx.py' `
-  --content $Content `
-  --template (Join-Path $SkillRoot 'assets\nwpu-2025-content-template.docx') `
-  --output (Join-Path $OutputRoot 'chapter-content.docx') `
-  --report (Join-Path $OutputRoot 'conversion-report.json') `
-  --cache (Join-Path $OutputRoot 'cache') `
-  --tinymist $Tinymist `
-  --mml2omml $Mml2Omml `
-  --node $Node `
-  --chapter-number 2
-if ($LASTEXITCODE -ne 0) { throw '转换失败' }
-
-& $Python 'scripts\audit_docx.py' `
-  (Join-Path $OutputRoot 'chapter-content.docx') `
-  --json (Join-Path $OutputRoot 'docx-audit.json')
-if ($LASTEXITCODE -ne 0) { throw '结构检查失败' }
-
-& $Python 'scripts\verify_source_manifest.py' `
-  (Join-Path $StageRoot 'export-manifest.json') `
-  --json (Join-Path $OutputRoot 'source-verification.json')
-if ($LASTEXITCODE -ne 0) { throw '源文件核验失败' }
+& $Python -B scripts/preflight_typst.py $Content --strict
+if ($LASTEXITCODE -ne 0) { throw '单章预检失败' }
+$ChapterArgs = @(
+  '--content', $Content, '--chapter-number', '1',
+  '--template', 'assets/nwpu-2025-content-template.docx',
+  '--output', $Docx, '--report', (Join-Path $Run 'conversion-report.json'),
+  '--cache', (Join-Path $Run 'cache')
+)
+& $Python -B scripts/build_docx.py @ChapterArgs @Tools
+if ($LASTEXITCODE -ne 0) { throw '单章转换失败' }
+& $Python -B scripts/audit_docx.py $Docx --json (Join-Path $Run 'docx-audit.json')
+if ($LASTEXITCODE -ne 0) { throw '无法读取文档结构' }
+& $Python -B scripts/verify_source_manifest.py (Join-Path $Stage 'export-manifest.json')
+if ($LASTEXITCODE -ne 0) { throw '源文件或暂存文件发生变化' }
 ```
 
-转换后检查：
+通用入口保留可编辑域。交付前请核对结构报告中的公式、图片、表格和引用数量，在 Word 中更新域并检查实际分页。
 
-1. `conversion-report.json` 中没有公式、图片或引用失败；
-2. `docx-audit.json` 中存在预期的 OMML、`SEQ`、`REF`、图片和表格数量；
-3. `source-verification.json` 中源文件和暂存副本均为 `passed`；
-4. 在 Word 中按 `Ctrl+A`，再按 `F9` 更新全部编号和引用；
-5. 目视检查公式、图片尺寸、表格分页和标题层级。
+</details>
 
-如果章节正文并不在入口文件中，应把暂存副本中真正承载内容的文件传给
-`--content`，不要把只有模板导入和 `include` 的包装文件直接交给转换器。
+## 本地文件与隐私
 
-## 使用自己的 Word 模板
+转换过程只读源项目，将所需文件复制到新工作目录。工作目录、缓存和交付路径应位于源项目及本仓库之外。学校版式的交付文件只在核验通过后生成，同名文件不会被覆盖。
 
-把 `--template` 指向一个不含示例正文的空白 `.docx`。模板至少应定义 Word
-内置的 `Heading 1/2/3`、`Normal`、`Caption` 和 `Footer` 样式。转换器会向模板
-追加内容，因此不要直接传入已经含有论文正文的文件。
+**工作目录和缓存可能包含正文、图片、公式、文献、绝对路径和个人资料。** 分享问题时请使用虚构样例，或只提供脱敏后的报错片段。请勿将真实稿件、学校原件、工作目录、缓存、报告或校样提交到公开仓库。
 
-内置样式的说明见
-[`references/nwpu-2025-word-style-profile.md`](references/nwpu-2025-word-style-profile.md)。
-后续修改字体、字号、段距或编号时，应修改 Word 样式定义，而不是逐段调整。
-
-## 合成测试样例
-
-[`examples/synthetic-project/content.typ`](examples/synthetic-project/content.typ)
-是完全虚构的回归测试材料，覆盖标题、图片、三线表、行内/独立公式以及图表公式
-交叉引用，不包含真实论文内容。可以把它直接传给 `preflight_typst.py` 和
-`build_docx.py` 做环境冒烟测试。
-
-[`examples/synthetic-thesis/main.typ`](examples/synthetic-thesis/main.typ) 是虚构的
-多章节项目，覆盖嵌套包含、图表公式、编号列表和跨章引用。可运行回归测试：
+## 测试与许可
 
 ```powershell
-$Python = (Resolve-Path '.\.venv\Scripts\python.exe').Path
-$env:TYPSTDOCX_TINYMIST = 'C:\path\to\tinymist.exe'
-$env:TYPSTDOCX_MML2OMML = 'C:\Program Files\Microsoft Office\root\Office16\MML2OMML.XSL'
-$env:TYPSTDOCX_NODE = (Get-Command node).Source
-$env:NODE_PATH = (Resolve-Path '.\node_modules').Path
-& $Python -m unittest discover -s tests -v
+& $Python -B -m unittest discover -s tests -v
+if ($LASTEXITCODE -ne 0) { throw '测试失败' }
 ```
 
-完整转换测试需设置 `TYPSTDOCX_TINYMIST`、`TYPSTDOCX_MML2OMML`、
-`TYPSTDOCX_NODE` 和 `NODE_PATH`；PDF 图片测试还需要 Poppler 及 `reportlab`。
-未提供相关依赖时，测试会标记跳过，不能当作完整链路通过。
+完整测试需设置 `TYPSTDOCX_TINYMIST`、`TYPSTDOCX_MML2OMML`、`TYPSTDOCX_NODE`、`TYPSTDOCX_GUIDE`，并使 Node 能找到 sharp。单页 PDF 测试还需 Poppler 和 reportlab。依赖不足时部分测试会跳过。正式 Word 分页需另行试跑上述示例。
 
-## 隐私与源文件安全
-
-- 真实论文、图片、参考文献、转换缓存和输出文件必须放在 skill 目录之外；
-- 不在源项目中编译 Typst、创建缓存或生成 DOCX；
-- 暂存前后分别记录文件哈希，转换完成后再次验证；
-- `.gitignore` 会阻止常见项目副本、DOCX/PDF、报告和缓存被误提交，但它不能
-  代替发布前的人工检查。
-
-## 与其他转换方式的区别
-
-Typst 本身目前不直接输出 DOCX。Pandoc 适合较通用的文档转换；PDF 转 Word 更
-接近页面外观。TypstDocx Bridge 选择另一条路线：保留标题、图表、公式、编号和
-引用的语义，并让 Word 模板负责最终格式。它尤其适合“先取得可编辑内容，再在
-Word 中按单位模板统一排版”的论文交付流程。
-
-## 许可证
-
-本项目采用 [MIT License](LICENSE)。输入 Typst 项目、Microsoft Office、Tinymist、
-Node/Python 依赖和用户选择的字体仍受各自许可证约束。
+代码采用 [MIT License](LICENSE)。使用者自行准备具备使用权限的学校原件、字体、源文件和第三方软件。

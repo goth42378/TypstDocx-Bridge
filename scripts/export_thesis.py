@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Stage and export supported static Typst chapter includes as one NWPU DOCX."""
+"""Generic content handoff. Use export_nwpu.py for the original 2025 Word template."""
 from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -15,6 +14,8 @@ import build_docx
 import front_matter
 import preflight_typst
 import semantic_expansion
+from publish_docx import publish
+from resource_cache import file_digest
 
 
 def semantic_sources(path: Path, root: Path, stack: tuple[Path, ...] = ()) -> tuple[list[semantic_expansion.SourceSegment], bool]:
@@ -30,7 +31,7 @@ def check_sources(sources: list[semantic_expansion.SourceSegment | Path]) -> dic
     all_refs = []
     for segment in segments:
         lines = [preflight_typst.strip_line_comment(line) for line in segment.text.splitlines()]
-        all_labels.extend(label for line in lines for label in preflight_typst.LABEL_RE.findall(line))
+        all_labels.extend(label for line in lines for label in preflight_typst.LABEL_RE.findall(line) if label != "-")
         all_refs.extend(ref for line in lines for ref in preflight_typst.CROSSREF_RE.findall(line))
     counts = Counter(all_labels)
     duplicates = sorted(label for label, count in counts.items() if count > 1)
@@ -67,13 +68,26 @@ def main() -> int:
     p.add_argument("--front-matter-json", type=Path, help="Static metadata JSON if entry has no NWPU wrapper")
     p.add_argument("--populate-front-matter", action="store_true", help="Fill cover and abstracts from source or JSON; default leaves them blank")
     p.add_argument("--start-chapter", type=int, default=1)
+    p.add_argument("--cache-dir", type=Path, help="Shared local resource cache outside the source")
+    p.add_argument("--batch-size", type=int, default=160, help="Formulas per Tinymist compile (1–500)")
     args = p.parse_args()
     root = args.source_root.resolve(strict=True)
     work, output = args.work_dir.resolve(), args.output.resolve()
-    if work == root or work.is_relative_to(root) or output == root or output.is_relative_to(root):
-        p.error("work directory and output must be outside the source root")
+    skill = Path(__file__).resolve().parents[1]
+    if any(v.is_relative_to(r) for v in (work, output) for r in (root, skill)):
+        p.error("work and output must be outside the source and the skill")
+    if output.suffix.lower() != ".docx" or output.is_relative_to(work) or args.output.is_symlink():
+        p.error("choose a new DOCX outside the job directory")
+    try:
+        args.entry = str((root / args.entry).resolve(strict=True).relative_to(root))
+    except (OSError, ValueError) as exc:
+        p.error(f"entry must be an existing file within the source root: {exc}")
     if work.exists() or output.exists():
         p.error("work directory and output must be new; existing files are not overwritten")
+    if args.cache_dir is not None:
+        args.cache_dir = args.cache_dir.resolve()
+        if any(args.cache_dir.is_relative_to(directory) for directory in (root, work, Path(__file__).resolve().parents[1])):
+            p.error("cache must be outside source, skill and fresh work directory")
     if args.start_chapter < 1:
         p.error("start chapter must be positive")
     script_dir = Path(__file__).resolve().parent
@@ -82,9 +96,12 @@ def main() -> int:
                                    "--entry", args.entry, "--destination", str(stage)], check=False)
     if stage_result.returncode:
         return stage_result.returncode
-    report = {"status": "failed", "output": str(output), "source_verification": "not_run",
+    report = {"status": "failed", "profile": "generic-content", "output": str(output), "source_verification": "not_run",
               "warnings": [], "contents": []}
     try:
+        manifest = json.loads((stage / "export-manifest.json").read_text(encoding="utf-8"))
+        if manifest["missing_static_dependencies"]:
+            raise ValueError(f"Missing static dependencies: {manifest['missing_static_dependencies'][:4]}")
         sources, _ = semantic_sources(stage / args.entry, stage.resolve())
         report["contents"] = list(dict.fromkeys(str(segment.path.relative_to(stage.resolve())) for segment in sources))
         report["source_segments"] = len(sources)
@@ -105,7 +122,7 @@ def main() -> int:
         report["preflight"] = preflight
         if preflight["blocking_issues"]:
             raise ValueError("; ".join(preflight["blocking_issues"]))
-        opts = SimpleNamespace(content=sources[0].path, segments=sources, full_document=True, staged_root=stage.resolve(),
+        opts = SimpleNamespace(cache_dir=args.cache_dir, batch_size=args.batch_size, content=sources[0].path, segments=sources, full_document=True, staged_root=stage.resolve(),
                                chapter_number=args.start_chapter, even_header=even_header, front_matter=front,
                                populate_front_matter=args.populate_front_matter,
                                template=args.template.resolve(strict=True), output=work / "candidate.docx",
@@ -113,7 +130,7 @@ def main() -> int:
                                tinymist=args.tinymist.resolve(strict=True), mml2omml=args.mml2omml.resolve(strict=True),
                                node=args.node.resolve(strict=True), svg_script=script_dir / "svg_to_png.mjs")
         log = build_docx.build_document(opts)
-        report.update({"counts": log.counts, "unresolved_refs": sorted(set(log.unresolved_refs)),
+        report.update({"counts": log.counts, "timings": log.timings, "resources": log.resources, "unresolved_refs": sorted(set(log.unresolved_refs)),
                        "formula_failures": log.formula_failures, "image_failures": log.image_failures,
                        "front_matter_mode": "populated" if args.populate_front_matter else "blank",
                        "missing_front_matter": getattr(log, "front_missing", [])})
@@ -134,8 +151,8 @@ def main() -> int:
             try:
                 if output.exists():
                     raise FileExistsError(f"output appeared during conversion: {output}")
-                output.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(work / "candidate.docx"), str(output))
+                document = work / "candidate.docx"
+                publish(document, output, file_digest(document))
             except Exception as exc:
                 report["status"] = "failed"
                 report["error"] = f"could not safely publish output: {exc}"

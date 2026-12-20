@@ -1,4 +1,4 @@
 interface:
-  display_name: "TypstDocx Bridge"
-  short_description: "Export styled Typst content to editable Word"
-  default_prompt: "Use $export-typst-to-docx to convert a Typst project into a style-driven editable DOCX with headings, figures, three-line tables, editable equations, automatic numbering, and cross-references."
+  display_name: "TypstDocx Bridge · 西工大博士论文"
+  short_description: "将 Typst 论文按西工大学术博士原版模板导出为可编辑 Word，并核验目录"
+  default_prompt: "使用 $export-typst-to-docx 从当前确认的 Typst 入口按西工大 2025 学术博士 Word 原件导出论文，保留空白封面和中英文摘要，刷新并核验目录，源库只读。"
